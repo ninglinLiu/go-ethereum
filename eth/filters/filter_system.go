@@ -176,6 +176,12 @@ const (
 	logsChanSize = 10
 	// chainEvChanSize is the size of channel listening to ChainEvent.
 	chainEvChanSize = 10
+	// subChanSize is the per-subscription delivery buffer. The event loop
+	// never blocks on a subscriber, so a client that falls further behind
+	// than this misses events instead of stalling every other subscription
+	// and block import. The buffer absorbs short stalls such as one
+	// websocket write of the previous notification.
+	subChanSize = 128
 )
 
 type subscription struct {
@@ -190,6 +196,7 @@ type subscription struct {
 	txHashes  map[common.Hash]struct{} // contains transaction hashes for transactionReceipts subscription filtering
 	installed chan struct{}            // closed when the filter is installed
 	err       chan error               // closed when the filter is uninstalled
+	drops     atomic.Uint64            // events dropped because the subscriber was slow
 }
 
 // EventSystem creates subscriptions, processes events and broadcasts them to the
@@ -295,6 +302,9 @@ func (es *EventSystem) subscribe(sub *subscription) *Subscription {
 // SubscribeLogs creates a subscription that will write all logs matching the
 // given criteria to the given logs channel. Default value for the from and to
 // block is "latest". If the fromBlock > toBlock an error is returned.
+//
+// Delivery does not block. If logs cannot accept a batch immediately, that
+// batch is dropped for this subscription only.
 func (es *EventSystem) SubscribeLogs(crit ethereum.FilterQuery, logs chan []*types.Log) (*Subscription, error) {
 	if len(crit.Topics) > maxTopics {
 		return nil, errExceedMaxTopics
@@ -374,7 +384,8 @@ func (es *EventSystem) subscribeLogs(crit ethereum.FilterQuery, logs chan []*typ
 }
 
 // SubscribeNewHeads creates a subscription that writes the header of a block that is
-// imported in the chain.
+// imported in the chain. Delivery does not block: a header is dropped for this
+// subscription when headers cannot accept it immediately.
 func (es *EventSystem) SubscribeNewHeads(headers chan *types.Header) *Subscription {
 	sub := &subscription{
 		id:        rpc.NewID(),
@@ -391,7 +402,8 @@ func (es *EventSystem) SubscribeNewHeads(headers chan *types.Header) *Subscripti
 }
 
 // SubscribePendingTxs creates a subscription that writes transactions for
-// transactions that enter the transaction pool.
+// transactions that enter the transaction pool. Delivery does not block: a
+// batch is dropped for this subscription when txs cannot accept it immediately.
 func (es *EventSystem) SubscribePendingTxs(txs chan []*types.Transaction) *Subscription {
 	sub := &subscription{
 		id:        rpc.NewID(),
@@ -409,7 +421,8 @@ func (es *EventSystem) SubscribePendingTxs(txs chan []*types.Transaction) *Subsc
 
 // SubscribeTransactionReceipts creates a subscription that writes transaction receipts for
 // transactions when they are included in blocks. If txHashes is provided, only receipts
-// for those specific transaction hashes will be delivered.
+// for those specific transaction hashes will be delivered. Delivery does not block: a
+// batch is dropped for this subscription when receipts cannot accept it immediately.
 func (es *EventSystem) SubscribeTransactionReceipts(txHashes []common.Hash, receipts chan []*ReceiptWithTx) *Subscription {
 	hashSet := make(map[common.Hash]struct{}, len(txHashes))
 	for _, h := range txHashes {
@@ -439,27 +452,41 @@ func (es *EventSystem) handleLogs(filters filterIndex, ev []*types.Log) {
 	for _, f := range filters[LogsSubscription] {
 		matchedLogs := filterLogs(ev, f.logsCrit.FromBlock, f.logsCrit.ToBlock, f.logsCrit.Addresses, f.logsCrit.Topics)
 		if len(matchedLogs) > 0 {
-			f.logs <- matchedLogs
+			deliver(f, f.logs, matchedLogs)
 		}
 	}
 }
 
 func (es *EventSystem) handleTxsEvent(filters filterIndex, ev core.NewTxsEvent) {
 	for _, f := range filters[PendingTransactionsSubscription] {
-		f.txs <- ev.Txs
+		deliver(f, f.txs, ev.Txs)
 	}
 }
 
 func (es *EventSystem) handleChainEvent(filters filterIndex, ev core.ChainEvent) {
 	for _, f := range filters[BlocksSubscription] {
-		f.headers <- ev.Header
+		deliver(f, f.headers, ev.Header)
 	}
 
 	// Handle transaction receipts subscriptions when a new block is added
 	for _, f := range filters[TransactionReceiptsSubscription] {
 		matchedReceipts := filterReceipts(f.txHashes, ev)
 		if len(matchedReceipts) > 0 {
-			f.receipts <- matchedReceipts
+			deliver(f, f.receipts, matchedReceipts)
+		}
+	}
+}
+
+// deliver queues v on ch without blocking. Block import broadcasts chain and
+// log events synchronously, and this event loop is the consumer of those
+// feeds. A blocking send here lets one slow subscriber fill the feed buffers
+// and stall import, so a full subscription channel drops the event instead.
+func deliver[T any](f *subscription, ch chan<- T, v T) {
+	select {
+	case ch <- v:
+	default:
+		if f.drops.Add(1) == 1 {
+			log.Warn("Dropped events for slow filter subscription", "id", f.id)
 		}
 	}
 }

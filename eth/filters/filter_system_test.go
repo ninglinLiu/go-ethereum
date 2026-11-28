@@ -25,6 +25,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus/ethash"
 	"github.com/ethereum/go-ethereum/core"
@@ -226,9 +227,9 @@ func TestBlockSubscription(t *testing.T) {
 		chainEvents = append(chainEvents, core.ChainEvent{Header: blk.Header()})
 	}
 
-	chan0 := make(chan *types.Header)
+	chan0 := make(chan *types.Header, len(chainEvents))
 	sub0 := api.events.SubscribeNewHeads(chan0)
-	chan1 := make(chan *types.Header)
+	chan1 := make(chan *types.Header, len(chainEvents))
 	sub1 := api.events.SubscribeNewHeads(chan1)
 
 	go func() { // simulate client
@@ -789,6 +790,80 @@ func TestPendingTxFilterDeadlock(t *testing.T) {
 	}
 }
 
+// TestSlowSubscriberDoesNotStallDelivery reproduces #36249: one subscriber that
+// does not read must not block chain or log delivery. The shared event loop
+// used to block on that subscriber, the feed buffers filled, and Feed.Send
+// (called synchronously from block import) stalled.
+func TestSlowSubscriberDoesNotStallDelivery(t *testing.T) {
+	t.Parallel()
+
+	const n = chainEvChanSize + logsChanSize + 5
+
+	var (
+		db           = rawdb.NewMemoryDatabase()
+		backend, sys = newTestFilterSystem(db, Config{})
+		api          = NewFilterAPI(sys)
+		slowHeads    = make(chan *types.Header)    // never read
+		fastHeads    = make(chan *types.Header, n) // holds every event without a concurrent reader
+		slowLogs     = make(chan []*types.Log)     // never read
+		fastLogs     = make(chan []*types.Log, n)
+	)
+
+	slowHeadSub := api.events.SubscribeNewHeads(slowHeads)
+	fastHeadSub := api.events.SubscribeNewHeads(fastHeads)
+	slowLogSub, err := api.events.SubscribeLogs(ethereum.FilterQuery{}, slowLogs)
+	if err != nil {
+		t.Fatalf("subscribe slow logs: %v", err)
+	}
+	fastLogSub, err := api.events.SubscribeLogs(ethereum.FilterQuery{}, fastLogs)
+	if err != nil {
+		t.Fatalf("subscribe fast logs: %v", err)
+	}
+	defer slowHeadSub.Unsubscribe()
+	defer fastHeadSub.Unsubscribe()
+	defer slowLogSub.Unsubscribe()
+	defer fastLogSub.Unsubscribe()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < n; i++ {
+			backend.chainFeed.Send(core.ChainEvent{
+				Header: &types.Header{Number: big.NewInt(int64(i + 1))},
+			})
+			backend.logsFeed.Send([]*types.Log{{
+				BlockNumber: uint64(i + 1),
+				Index:       uint(i),
+			}})
+		}
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("chain and log delivery stalled behind a slow subscriber")
+	}
+
+	for i := 0; i < n; i++ {
+		select {
+		case got := <-fastHeads:
+			if got.Number.Uint64() != uint64(i+1) {
+				t.Fatalf("head %d: got block %d", i, got.Number.Uint64())
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("fast head subscriber missing event %d", i)
+		}
+		select {
+		case got := <-fastLogs:
+			if len(got) != 1 || got[0].BlockNumber != uint64(i+1) {
+				t.Fatalf("logs %d: got %+v", i, got)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("fast log subscriber missing event %d", i)
+		}
+	}
+}
+
 // TestTransactionReceiptsSubscription tests the transaction receipts subscription functionality
 func TestTransactionReceiptsSubscription(t *testing.T) {
 	t.Parallel()
@@ -880,7 +955,7 @@ func TestTransactionReceiptsSubscription(t *testing.T) {
 	// Run test cases
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			receiptsChan := make(chan []*ReceiptWithTx)
+			receiptsChan := make(chan []*ReceiptWithTx, 1)
 			sub := api.events.SubscribeTransactionReceipts(tc.filterTxHashes, receiptsChan)
 
 			// Send chain event
